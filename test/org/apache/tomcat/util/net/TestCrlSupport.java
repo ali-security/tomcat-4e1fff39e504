@@ -18,6 +18,8 @@ package org.apache.tomcat.util.net;
 
 import java.io.File;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -25,18 +27,26 @@ import java.util.List;
 import javax.net.ssl.SSLHandshakeException;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
 import org.junit.runners.Parameterized.Parameters;
 
+import org.apache.catalina.LifecycleException;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.tomcat.util.buf.ByteChunk;
 
 @RunWith(Parameterized.class)
 public class TestCrlSupport extends TomcatBaseTest {
+
+    /*
+     * A well formed PEM block that does not contain a valid CRL. Every TLS implementation has to reject it.
+     */
+    private static final String INVALID_CRL =
+            "-----BEGIN X509 CRL-----\n" + "bm90LWEtdmFsaWQtQ1JM\n" + "-----END X509 CRL-----\n";
 
     @Parameters(name = "{0} with OpenSSL trust {2}, revoked cert {4}, CRL {5}")
     public static Collection<Object[]> parameters() {
@@ -120,5 +130,34 @@ public class TestCrlSupport extends TomcatBaseTest {
         } else {
             Assert.assertFalse(body, body.startsWith("OK-"));
         }
+    }
+
+
+    /*
+     * A CRL that cannot be loaded must not be silently ignored. If it is, the connector starts with CRL checking
+     * requested but no CRL loaded and every revoked client certificate is accepted. The failure has to be reported so
+     * that the connector does not start.
+     */
+    @Test
+    public void testInvalidCrlIsNotIgnored() throws Exception {
+        // The client certificate and the CRL configured in setUp() play no part in this test so only run it once for
+        // each TLS implementation and trust configuration.
+        Assume.assumeFalse(clientCertificateIsRevoked);
+        Assume.assumeFalse(crlIsPopulated);
+
+        File invalidCrl = File.createTempFile("invalid-crl-", ".pem", getTemporaryDirectory());
+        addDeleteOnTearDown(invalidCrl);
+        Files.write(invalidCrl.toPath(), INVALID_CRL.getBytes(StandardCharsets.US_ASCII));
+
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.getConnector().findSslHostConfigs()[0].setCertificateRevocationListFile(invalidCrl.getAbsolutePath());
+
+        try {
+            tomcat.start();
+        } catch (LifecycleException e) {
+            // Expected. The CRL could not be loaded and the failure was reported.
+            return;
+        }
+        Assert.fail("Connector started with a CRL that could not be loaded");
     }
 }
